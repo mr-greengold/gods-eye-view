@@ -17,6 +17,16 @@ import {
   POSITION_UPDATE_MS,
   RING_ROTATION_MS,
 } from './policy.js';
+import {
+  SPOTLIGHT_MATCH_RGBA,
+  SPOTLIGHT_MATCH_SCALE_FACTOR,
+  beginSpotlightReconcile,
+  clearSpotlightLayerCount,
+  endSpotlightReconcile,
+  isSpotlightHighlighted,
+  layerMatchesSpotlightTarget,
+  spotlightVisit,
+} from '../../data/spotlight.js';
 
 /**
  * The satellites layer's drawing, through the renderer contract's draw port:
@@ -38,6 +48,17 @@ const POINT_SCALE_BY_DISTANCE = Object.freeze({
   nearValue: 1.5,
   far: 2e7,
   farValue: 0.6,
+});
+
+/**
+ * Ambient satellite dots dissolve out smoothly across 1,600 km → 800 km as the
+ * camera descends into G3 Regional so they never snap off on retirement.
+ */
+const POINT_FADE_BY_DISTANCE = Object.freeze({
+  near: 800_000,
+  nearValue: 0.0,
+  far: 1_600_000,
+  farValue: 1.0,
 });
 
 /**
@@ -296,11 +317,6 @@ export function createRendering({
     sets?.rings.upsert([path.item]);
   }
 
-  /** Whether a ring is shown; false when there is none. */
-  function _orbitPathShown(noradId) {
-    return layerState._orbitPaths.get(noradId)?.item.show === true;
-  }
-
   /**
    * Draw a ring at `factor` times the alpha it was built with for `source`
    * (`'cockpit'` dim or `'station'` close-up fade); both channels compose
@@ -333,10 +349,19 @@ export function createRendering({
     _markDirty(noradId);
   }
 
-  /** Compose a dot's style colour with independent focus, station, and sprite-fade factors. */
+  /** Compose a dot's style colour with spotlight highlight, focus, station, and sprite-fade factors. */
   function _applyPointAlpha(noradId, point) {
-    const base = point._baseColor ?? point.color;
+    const highlighted = Boolean(point._spotlightHighlighted);
+    const base = highlighted
+      ? SPOTLIGHT_MATCH_RGBA
+      : (point._baseColor ?? point.color);
     const baseOutline = point._baseOutline ?? point.outlineColor;
+    const basePx = point._basePixelSize ?? point.pixelSize;
+    if (basePx > 0) {
+      point.pixelSize = highlighted
+        ? basePx * SPOTLIGHT_MATCH_SCALE_FACTOR
+        : basePx;
+    }
     const focusFactor = point._focusAlpha ?? 1;
     const stationFactor = point._stationAlphaFactor ?? 1;
     const spriteFactor = point._spriteAlphaFactor ?? 1;
@@ -457,11 +482,6 @@ export function createRendering({
   function _trackedDotState() {
     if (!trackedDot?.drawn) return null;
     return { pos: trackedDot.item.pos, atMs: trackedDot.atMs };
-  }
-
-  /** Whether a satellite's dot is shown; false when it has none. */
-  function _pointShown(noradId) {
-    return layerState._points.get(noradId)?.show === true;
   }
 
   /** Show or hide the tracked satellite's dot (the Cockpit rides it). */
@@ -596,19 +616,28 @@ export function createRendering({
    * @param {object} style A `POINT_STYLES` entry.
    */
   function _addPoint(noradId, position, style, show = true) {
+    const satRecord = layerState._catalog?.get(noradId) ?? null;
+    const highlighted =
+      noradId !== layerState._trackedNorad &&
+      isSpotlightHighlighted('satellites', noradId, satRecord);
     layerState._points.set(noradId, {
       id: String(noradId),
       pos: { x: position.x, y: position.y, z: position.z },
-      pixelSize: style.pixelSize,
-      color: style.color,
+      pixelSize: highlighted
+        ? style.pixelSize * SPOTLIGHT_MATCH_SCALE_FACTOR
+        : style.pixelSize,
+      color: highlighted ? SPOTLIGHT_MATCH_RGBA : style.color,
       outlineColor: style.outlineColor,
       outlineWidth: style.outlineWidth,
       _baseColor: style.color,
       _baseOutline: style.outlineColor,
+      _basePixelSize: style.pixelSize,
+      _spotlightHighlighted: highlighted,
       _focusAlpha: 1,
       _stationAlphaFactor: 1,
       _spriteAlphaFactor: 1,
       scaleByDistance: POINT_SCALE_BY_DISTANCE,
+      fadeByDistance: POINT_FADE_BY_DISTANCE,
       disableDepthTest: 0,
       show,
       meta: { noradId },
@@ -678,6 +707,7 @@ export function createRendering({
   function _setPointStyle(noradId, style) {
     const point = layerState._points.get(noradId);
     if (!point) return;
+    point._basePixelSize = style.pixelSize;
     point.pixelSize = style.pixelSize;
     point._baseColor = style.color;
     point._baseOutline = style.outlineColor;
@@ -689,10 +719,15 @@ export function createRendering({
   function _restorePoint(noradId, style, show = true) {
     const point = layerState._points.get(noradId);
     if (!point) return;
+    const satRecord = layerState._catalog?.get(noradId) ?? null;
     point.show = show;
+    point._basePixelSize = style.pixelSize;
     point.pixelSize = style.pixelSize;
     point._baseColor = style.color;
     point._baseOutline = style.outlineColor;
+    point._spotlightHighlighted =
+      noradId !== layerState._trackedNorad &&
+      isSpotlightHighlighted('satellites', noradId, satRecord);
     point._spriteAlphaFactor = 1;
     point.outlineWidth = style.outlineWidth;
     point.disableDepthTest = 0;
@@ -1123,10 +1158,10 @@ export function createRendering({
 
     // While the Cockpit rides the tracked satellite, keep its marks hidden.
     if (layerState._cockpitSubjectNorad !== null)
-      parts.cockpit?._syncCockpitSubjectVisuals();
+      parts.cockpit._syncCockpitSubjectVisuals();
 
     // NASA's live video beside the card while the ISS is selected.
-    parts.stationPanel?._syncStationPanel();
+    parts.stationPanel._syncStationPanel();
 
     _updatePointFocus(now);
 
@@ -1206,11 +1241,39 @@ export function createRendering({
   let focusScreen = new Float32Array(0);
   const focusOrder = [];
   const focusScreenXY = { x: 0, y: 0 };
+  function _syncSpotlight() {
+    const targeted = layerMatchesSpotlightTarget('satellites');
+    if (targeted) beginSpotlightReconcile('satellites');
+    const trackedId = layerState._trackedNorad;
+    for (const [noradId, point] of layerState._points) {
+      const satRecord = layerState._catalog?.get(noradId) ?? null;
+      if (targeted) spotlightVisit('satellites', noradId, satRecord);
+      const highlighted =
+        noradId !== trackedId &&
+        isSpotlightHighlighted('satellites', noradId, satRecord);
+      if (Boolean(point._spotlightHighlighted) !== highlighted) {
+        point._spotlightHighlighted = highlighted;
+        _applyPointAlpha(noradId, point);
+      }
+    }
+    if (targeted) endSpotlightReconcile('satellites');
+    else clearSpotlightLayerCount('satellites');
+    _flushPoints();
+  }
+
   function _updatePointFocus(nowMs) {
     const target = getFocusTarget();
+    let hasHighlighted = false;
+    for (const point of layerState._points.values()) {
+      if (point?._spotlightHighlighted) {
+        hasHighlighted = true;
+        break;
+      }
+    }
     if (
       !layerState._params.showPoints ||
-      !focusPassIsNeeded(target, layerState._activeFocusCount)
+      (!focusPassIsNeeded(target, layerState._activeFocusCount, 'satellites') &&
+        !hasHighlighted)
     ) {
       paceFading = false;
       return;
@@ -1291,7 +1354,17 @@ export function createRendering({
     baseColorFor,
     params,
   }) {
-    if (!focusPassIsNeeded(target, previousActiveCount)) {
+    let anyPreviouslyHighlighted = false;
+    for (const point of points?.values?.() || []) {
+      if (point?._spotlightHighlighted) {
+        anyPreviouslyHighlighted = true;
+        break;
+      }
+    }
+    if (
+      !focusPassIsNeeded(target, previousActiveCount, 'satellites') &&
+      !anyPreviouslyHighlighted
+    ) {
       return { writes: 0, transitioning: false, activeCount: 0, ran: false };
     }
     let writes = 0;
@@ -1299,12 +1372,14 @@ export function createRendering({
     let activeCount = 0;
     for (const [noradId, point] of points || []) {
       if (noradId === trackedId || !point?.pos) continue;
+      const satRecord = layerState._catalog?.get(noradId) ?? null;
       const cameraDistance = cameraDistanceFor(point.pos);
       const distanceScale = nearFarScalarValueAtDistance(
         point.scaleByDistance,
         cameraDistance,
       );
-      const halfExtentPx = (point.pixelSize || 5) * distanceScale * 0.5;
+      const basePx = point._basePixelSize ?? point.pixelSize ?? 5;
+      const halfExtentPx = basePx * distanceScale * 0.5;
       const focus = advanceSpriteFocus(point, {
         // Hidden points still release toward identity, preventing stale dim
         // alpha if a catalog/presentation toggle later makes them visible.
@@ -1316,21 +1391,42 @@ export function createRendering({
         params,
         spriteHalfWidthPx: halfExtentPx,
         spriteHalfHeightPx: halfExtentPx,
+        layerId: 'satellites',
+        entityId: String(noradId),
+        record: satRecord,
       });
       transitioning ||= focus.transitioning;
       if (focus.active) activeCount += 1;
       const base = baseColorFor(noradId);
       point._baseColor = base;
+      point._basePixelSize = basePx;
       point._focusAlpha = focus.factor;
+      const highlighted = isSpotlightHighlighted(
+        'satellites',
+        noradId,
+        satRecord,
+      );
+      const highlightFlipped =
+        Boolean(point._spotlightHighlighted) !== highlighted;
+      point._spotlightHighlighted = highlighted;
+      const effectiveBase = highlighted ? SPOTLIGHT_MATCH_RGBA : base;
+      const nextPx = highlighted
+        ? basePx * SPOTLIGHT_MATCH_SCALE_FACTOR
+        : basePx;
       const alpha =
-        base[3] *
+        effectiveBase[3] *
         focus.factor *
         (point._stationAlphaFactor ?? 1) *
         (point._spriteAlphaFactor ?? 1);
-      if (focusAlphaNeedsWrite(point.color?.[3], alpha, params)) {
+      if (
+        highlightFlipped ||
+        point.pixelSize !== nextPx ||
+        focusAlphaNeedsWrite(point.color?.[3], alpha, params)
+      ) {
         // Point stays continuously present at the non-zero emphasis floor; its
         // own alpha yields around the tracked target, independent of draw order.
-        point.color = withAlpha(base, alpha);
+        point.pixelSize = nextPx;
+        point.color = withAlpha(effectiveBase, alpha);
         if (points === layerState._points) _markDirty(noradId);
         writes += 1;
       }
@@ -1349,14 +1445,12 @@ export function createRendering({
     _setPointsShown,
     _setOrbitPathsShown,
     _setOrbitPathShown,
-    _orbitPathShown,
     _setOrbitPathAlpha,
     _setPointShown,
     _setPointAlpha,
     _pointSpriteAlpha,
     _pointFocusAlpha,
     _setPointStyle,
-    _pointShown,
     _setTrackedDotShown,
     _trackedDrawnPosition,
     _setTrackedDotRing,
@@ -1384,13 +1478,12 @@ export function createRendering({
     _showOrbitPath,
     _updateOrbitPathRotations,
     _hideOrbitPath,
-    _propagateAll,
     _reckonPoints,
     _preRenderTick,
     _startPace,
     _stopPace,
-    _paceForTest: () => ({ ...pace.state(), pxPerSec: pacePxPerSec }),
     _updatePointFocus,
+    _syncSpotlight,
     applySatellitePointFocusDeemphasis,
     _flushPoints,
   };

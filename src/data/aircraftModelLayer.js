@@ -8,10 +8,7 @@ import {
   iconTrueSizePx,
   MODEL_DISSOLVE_MS,
 } from './iconTrueSize.js';
-import {
-  aircraftTreatmentAlpha,
-  DEFAULT_AIRCRAFT_RECESSION_PARAMS,
-} from './aircraftRecession.js';
+import { aircraftTreatmentAlpha } from './aircraftRecession.js';
 import {
   AIRCRAFT_ENVIRONMENT_MAP_OPTIONS,
   aircraftModelBlend,
@@ -20,7 +17,6 @@ import {
   createModelRecord,
   modelIsRendering,
   placeModel,
-  showModel,
 } from './modelRecord.js';
 import { modelDrawnScale } from './modelVisualAnchor.js';
 import {
@@ -28,7 +24,8 @@ import {
   createScreenSpeed,
   paceHzForSpeed,
 } from '../renderPace.js';
-import { ROTOR_FPS } from './rotorFrames.js';
+import { HELICOPTER_VIEW } from './aircraftViews.js';
+import { spriteFrameCount } from './spriteFrames.js';
 import { fleetModelSet, fleetPartTable } from './fleetModels.js';
 import { aircraftLayerPartState } from './modelPartDrivers.js';
 import { findCamera, findDraw, rendererOf } from '../render/rendererOf.js';
@@ -40,6 +37,7 @@ import {
   RADIANS_PER_DEGREE,
   sub,
 } from '../geo/vector.js';
+import { fleetColor } from './fleetModelDraw.js';
 
 /** A white tint: what an IR-boosted model draws with. */
 const WHITE = Object.freeze([1, 1, 1, 1]);
@@ -51,15 +49,10 @@ const FLEET_MODEL_RETRY_MS = 5000;
 const PREWARM_CAP = 8;
 /** Maximum distinct fleet model types warmed up in view at once. */
 const WARMUP_TYPE_CAP = 8;
+/** A model tint whose alpha moves less than this is not rewritten. */
+const TINT_WRITE_EPSILON = 0.005;
 /** Quantize handoff `minPixelSize` to 0.25 px (preserving exact 0 at deep zoom). */
 const quantizeMinPx = (px) => (px > 0 ? Math.round(px * 4) / 4 : 0);
-
-/** A colour as the draw contract's `[r, g, b, a]`, from `{red, green, blue, alpha}`. */
-function rgba(color) {
-  if (!color) return null;
-  if (typeof color === 'string' || Array.isArray(color)) return color;
-  return [color.red, color.green, color.blue, color.alpha ?? 1];
-}
 
 /**
  * Whether `point` is inside the eye's view cone (`pose`), with `slack` metres
@@ -155,7 +148,6 @@ export function createAircraftModels({
 }) {
   const { isTr3b } = services.aircraftPresentation;
   const { focusNowMs, getFocusTarget } = services.focus;
-  const writeEpsilon = DEFAULT_AIRCRAFT_RECESSION_PARAMS.writeEpsilon;
   let instances = 0;
   /** The fleet items this tick wrote, sent together when it ends. */
   let pendingItems = [];
@@ -189,6 +181,9 @@ export function createAircraftModels({
   const PACE_FADE_HZ = 20;
   /** A rotor drawn this recently is in view. */
   const PACE_ROTOR_SEEN_MS = 600;
+  /** Rotor frames a helicopter in view shows a second (its sheet's `frames.fps`). */
+  const HELICOPTER_FPS =
+    spriteFrameCount(HELICOPTER_VIEW) > 1 ? HELICOPTER_VIEW.frames.fps : 0;
   let paceReadMs = -Infinity;
   let pacePxPerSec = 0;
 
@@ -239,10 +234,10 @@ export function createAircraftModels({
     }
     let hz = paceHzForSpeed(pacePxPerSec);
     if (state._iconFocusFading > 0 && hz < PACE_FADE_HZ) hz = PACE_FADE_HZ;
-    // A helicopter in view turns its rotor ROTOR_FPS times a second.
+    // A helicopter in view turns its rotor `frames.fps` times a second.
     const rotorAtMs = parts.icons._rotorDrawnAtMs?.() ?? -Infinity;
-    if (nowMs - rotorAtMs < PACE_ROTOR_SEEN_MS && hz < ROTOR_FPS)
-      hz = ROTOR_FPS;
+    if (nowMs - rotorAtMs < PACE_ROTOR_SEEN_MS && hz < HELICOPTER_FPS)
+      hz = HELICOPTER_FPS;
     return hz;
   }
   /** The ground sample's exclusions, kept while the sets they name live. */
@@ -462,6 +457,13 @@ export function createAircraftModels({
     return fromDegrees(at.lon, at.lat, h + _modelSpec(meta).bellyM);
   }
 
+  /** How far over the ground a contact's model stands, metres; undefined for
+   *  a contact not held. */
+  function _standsAtM(icao24) {
+    const meta = state.records.data.get(icao24);
+    return meta ? _modelSpec(meta).bellyM : undefined;
+  }
+
   /** How a contact's model draws now: the IR boost's flat white, or its tint. */
   function _shadingOf() {
     return state._irBoost ? 'unlit' : 'pbr';
@@ -477,7 +479,7 @@ export function createAircraftModels({
       tint[0] === base[0] &&
       tint[1] === base[1] &&
       tint[2] === base[2] &&
-      Math.abs(tint[3] - alpha) <= writeEpsilon
+      Math.abs(tint[3] - alpha) <= TINT_WRITE_EPSILON
     )
       return;
     record.tint = [base[0], base[1], base[2], alpha];
@@ -694,7 +696,7 @@ export function createAircraftModels({
       record.gltf = _gltfOf(spec);
       record.tint = WHITE;
       placeModel(record, pos, 0);
-      showModel(record, false);
+      record.show = false;
       writes.push(_itemOf(typeKey, record));
     }
     if (writes.length) warmup.upsert(writes);
@@ -723,7 +725,7 @@ export function createAircraftModels({
     _retryFailedFleetModel(set, icao24, record);
     const displayPos = _modelDisplayPosition(icao24, pos);
     if (!displayPos) {
-      showModel(record, false); // no ground evidence → nothing safe to place a depth-tested model at
+      record.show = false; // no ground evidence → nothing safe to place a depth-tested model at
       _send(set, icao24, record, spec, out);
       dissolvingOut.delete(icao24);
       if (typeof icons.update === 'function')
@@ -737,7 +739,7 @@ export function createAircraftModels({
     _poseParts(record, meta, spec);
     record.minPixelSize = _handoffMinPixelSize(icao24, displayPos, spec);
     if (!record.ready) {
-      showModel(record, false); // not loaded yet → keep the 2D icon, no half-model flash
+      record.show = false; // not loaded yet → keep the 2D icon, no half-model flash
       _send(set, icao24, record, spec, out);
       dissolvingOut.delete(icao24);
       if (typeof icons.update === 'function')
@@ -746,7 +748,7 @@ export function createAircraftModels({
       return false;
     }
     beforeShow?.();
-    showModel(record, true);
+    record.show = true;
     _send(set, icao24, record, spec, out);
     const prevExit = exitingModels.get(icao24);
     exitingModels.delete(icao24);
@@ -954,7 +956,7 @@ export function createAircraftModels({
     });
     record.url = resolveAsset(spec.url);
     record.gltf = _gltfOf(spec);
-    record.tint = state._irBoost ? WHITE : rgba(_modelColor(icao24));
+    record.tint = state._irBoost ? WHITE : fleetColor(_modelColor(icao24));
     // Admitted, not yet the visual: the handoff places and shows it, and the
     // set loads it from its first write.
     state._models.set(icao24, record);
@@ -1066,7 +1068,7 @@ export function createAircraftModels({
   function _hideTrackedModel() {
     const record = state._trackedModel;
     if (!record) return;
-    showModel(record, false);
+    record.show = false;
     _send(
       state._modelSets?.tracked,
       record.id,
@@ -1160,7 +1162,7 @@ export function createAircraftModels({
     const icao24 = state._trackedIcao;
     const record = icao24 ? state._models.get(icao24) : null;
     if (!record?.show) return;
-    showModel(record, false);
+    record.show = false;
     _send(state._modelSets?.fleet, icao24, record, _modelSpec(_metaOf(icao24)));
   }
 
@@ -1181,7 +1183,7 @@ export function createAircraftModels({
     _retryFailedFleetModel(set, icao24, record);
     const displayPos = _modelDisplayPosition(icao24, position);
     if (displayPos) placeModel(record, displayPos, _modelHeading(course, meta));
-    else showModel(record, false); // nowhere safe to draw it
+    else record.show = false; // nowhere safe to draw it
     _send(set, icao24, record, _modelSpec(meta), out);
   }
 
@@ -1240,7 +1242,7 @@ export function createAircraftModels({
       // white. Boosted models also skip the recession fade: hot targets
       // stay full-strength at any range (icons keep their normal
       // fade — full-opacity glyph walls read as overwhelming).
-      base: state._irBoost ? WHITE : rgba(_modelColor(icao24)),
+      base: state._irBoost ? WHITE : fleetColor(_modelColor(icao24)),
       alpha: state._irBoost
         ? 1
         : aircraftTreatmentAlpha({
@@ -1330,7 +1332,7 @@ export function createAircraftModels({
             pos,
             _modelHeading(parts.motion._trackedDisplayCourse(), meta),
           );
-          showModel(record, false);
+          record.show = false;
           _send(state._modelSets.tracked, icao24, record, spec);
         } else {
           _hideTrackedModel();
@@ -1379,7 +1381,7 @@ export function createAircraftModels({
     // The tracked aircraft uses the same dominant light tint as the fleet;
     // the IR boost removes the remaining diffuse hint with flat white. It
     // fades like the tracked billboard while the plane is stale.
-    const base = state._irBoost ? WHITE : rgba(_modelColor(icao24));
+    const base = state._irBoost ? WHITE : fleetColor(_modelColor(icao24));
     _treat(record, {
       base,
       alpha: parts.tracking._trackedStaleCue?.(icao24)?.dimmed
@@ -1401,7 +1403,7 @@ export function createAircraftModels({
     );
     _poseParts(record, meta, spec);
     record.minPixelSize = _handoffMinPixelSize(icao24, displayPos, spec);
-    showModel(record, record.ready);
+    record.show = record.ready;
     _send(state._modelSets.tracked, icao24, record, spec);
     if (record.ready) {
       if (
@@ -1460,7 +1462,7 @@ export function createAircraftModels({
               const record = state._models.get(item.id);
               if (record) {
                 record.sent = null;
-                showModel(record, false);
+                record.show = false;
               }
               _showReleasedIcon(item.id);
             }
@@ -1488,6 +1490,8 @@ export function createAircraftModels({
     if (nowMs - state._lastFleetTickMs < policy.FLEET_DR_INTERVAL_MS) return;
     state._lastFleetTickMs = nowMs;
     const pose = _pose();
+    // Following the clock, the records are for the time shown.
+    parts.timelineRecords?.pass(nowMs);
     // Every contact in this pass shares the same delayed display instant.
     const t = parts.icons._displayMs();
 
@@ -1505,7 +1509,10 @@ export function createAircraftModels({
       t,
       state._scratchFleetRenderTime,
     );
-    afterReplan(renderTime, t, nowMs, pose?.position ?? null);
+    afterReplan(renderTime, t, nowMs, pose?.position ?? null, pose);
+    // Reconcile spotlight visibility (`isolate` / `exclude`) & live counts
+    // before focus de-emphasis and 3D model eligibility.
+    parts.icons._syncSpotlightHidden?.(nowMs);
     const focusTarget = getFocusTarget();
     parts.icons._focusIcons(t, nowMs, focusTarget);
     // Airborne helicopters in view step their rotor frame (none: no work).
@@ -1554,6 +1561,8 @@ export function createAircraftModels({
       // `_updateTrackedModel`), so selecting it never changes its form; in
       // cockpit it is the airframe you sit in, and takes no slot.
       if (icao === state._trackedIcao && state._cockpitContactMode) continue;
+      // Spotlight-hidden contacts (`isolate`/`exclude`) must not draw 3D models.
+      if (icons.spotlightHidden?.(icao)) continue;
       // A converted TR-3B renders as an icon and can never take a model, so
       // it must not occupy a CAP SLOT either — excluded here at selection time,
       // not just at the handoff below, or accumulated conversions would starve
@@ -1644,6 +1653,7 @@ export function createAircraftModels({
         const iconPos = icons.position(icao, t);
         if (
           icons.unseen?.(icao) ||
+          icons.spotlightHidden?.(icao) ||
           !parts.icons._aboveHorizon(iconPos, occluder)
         ) {
           exitingModels.delete(icao);
@@ -1724,7 +1734,7 @@ export function createAircraftModels({
         // there yet at the time drawn is hidden as one beyond it.
         const hidden = state._models.get(icao24);
         if (hidden?.show) {
-          showModel(hidden, false);
+          hidden.show = false;
           _send(
             state._modelSets?.fleet,
             icao24,
@@ -1779,13 +1789,14 @@ export function createAircraftModels({
         displayPos,
         _modelHeading(icons.course(icao24, t), meta),
       );
-      showModel(record, false);
+      record.show = false;
       _send(state._modelSets?.fleet, icao24, record, spec, items);
     }
     _syncWarmupTypes(pose, t);
   }
   return {
     _createModelSets,
+    _standsAtM,
     _disposeModelSets,
     _setModelsShown,
     _modelSetIds,

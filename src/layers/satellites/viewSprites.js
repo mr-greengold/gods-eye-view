@@ -8,7 +8,7 @@ import {
   satelliteViewSubject,
 } from '../../data/satelliteViews.js';
 import { fromRadians } from '../../geo/ellipsoid.js';
-import { distance, vec } from '../../geo/vector.js';
+import { distance, smoothstep, vec } from '../../geo/vector.js';
 import {
   canvasOf,
   drawOf,
@@ -95,12 +95,6 @@ let instances = 0;
 
 function clamp01(x) {
   return x <= 0 ? 0 : x >= 1 ? 1 : x;
-}
-
-function smoothstep(edge0, edge1, x) {
-  if (edge1 === edge0) return x >= edge1 ? 1 : 0;
-  const t = clamp01((x - edge0) / (edge1 - edge0));
-  return t * t * (3 - 2 * t);
 }
 
 function smoothMax(a, b, k = SMOOTH_MAX_K_PX) {
@@ -1005,14 +999,6 @@ export function createSatelliteViewSprites({
       // companion (including when tracked).
       const owningModel = modelFor(parts, noradId);
       if (owningModel && stationGlbActive.has(owningModel.norad)) continue;
-      // Hide station sprite while Cockpit rides it if the station hides in Cockpit.
-      if (
-        isStation &&
-        cockpitHeld &&
-        owningModel?._trackedOnStation?.() &&
-        owningModel?.spec?.hideInCockpit
-      )
-        continue;
 
       const dotPos = isTracked
         ? trackedPos
@@ -1346,10 +1332,6 @@ export function createSatelliteViewSprites({
         layerState._cockpitHiddenPoints?.has(noradId) ||
         (noradId !== trackedNorad && !parts.controls._classVisible(noradId)) ||
         (prev.isStation && suppressedStations.has(noradId)) ||
-        (prev.isStation &&
-          cockpitHeld &&
-          owningModel?._trackedOnStation?.() &&
-          owningModel?.spec?.hideInCockpit) ||
         (!prev.isStation &&
           Boolean(owningModel) &&
           stationGlbActive.has(owningModel.norad));
