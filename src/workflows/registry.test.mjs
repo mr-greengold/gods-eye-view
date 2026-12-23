@@ -166,7 +166,22 @@ test('a scope fits a workflow by kind, drawn geometry, and whether a moving item
   assert.equal(scopeFits(still, { kind: 'aoi', geometry: 'polygon' }), true);
   assert.equal(scopeFits(still, { kind: 'scene' }), false);
   assert.equal(scopeFits(still, null), false);
-  assert.equal(scopeFits(defineWorkflow(cctv()), ship), true);
+  const anyLayer = cctv({ appliesTo: { scopes: ['entity', 'aoi'] } });
+  assert.equal(scopeFits(defineWorkflow(anyLayer), ship), true);
+  const traffic = defineWorkflow(cctv());
+  assert.equal(scopeFits(traffic, ship), false, 'its layer is not named');
+  assert.equal(scopeFits(traffic, { ...ship, layer: 'traffic' }), true);
+  assert.equal(scopeFits(traffic, { kind: 'aoi', geometry: 'polygon' }), true);
+});
+
+test('a time limit is a time in milliseconds a timer can hold', () => {
+  assert.equal(defineWorkflow(cctv({ timeLimitMs: 5 })).timeLimitMs, 5);
+  assert.equal('timeLimitMs' in defineWorkflow(cctv()), false);
+  for (const bad of [0, -1, NaN, Infinity, '60000', 2 ** 31])
+    assert.throws(
+      () => defineWorkflow(cctv({ timeLimitMs: bad })),
+      /timeLimitMs/,
+    );
 });
 
 test('a summary and an icon are kept when given as text, and left out otherwise', () => {
@@ -256,6 +271,41 @@ test('the registry refuses a second workflow with the same id until the first is
   assert.equal(registry.get('traffic_cctv'), undefined);
   registry.register(cctv({ title: 'Again' }));
   assert.equal(registry.get('traffic_cctv').title, 'Again');
+});
+
+test('a host can replace a registered workflow in place; its removal brings the first back', () => {
+  const registry = createWorkflowRegistry();
+  registry.register(cctv());
+  registry.register(cctv({ workflowId: 'later', tool: 'later' }));
+  const seen = [];
+  registry.subscribe((list) => seen.push(list.map((def) => def.title)));
+  const restore = registry.replace(cctv({ title: 'Host cameras' }));
+  assert.equal(registry.get('traffic_cctv').title, 'Host cameras');
+  assert.deepEqual(
+    registry.list().map((def) => def.workflowId),
+    ['traffic_cctv', 'later'],
+    'it keeps its place in the list',
+  );
+  restore();
+  assert.equal(registry.get('traffic_cctv').title, 'Traffic → live cameras');
+  assert.deepEqual(seen, [
+    ['Host cameras', 'Traffic → live cameras'],
+    ['Traffic → live cameras', 'Traffic → live cameras'],
+  ]);
+  assert.throws(
+    () => registry.replace(cctv({ workflowId: 'missing', tool: 'x' })),
+    /not registered/,
+  );
+});
+
+test('a workflow may pick its tool per run; it must be a function', () => {
+  const pick = (params) => (params.satellite ? 'named' : 'every');
+  assert.equal(defineWorkflow(cctv({ toolFor: pick })).toolFor, pick);
+  assert.equal('toolFor' in defineWorkflow(cctv()), false);
+  assert.throws(
+    () => defineWorkflow(cctv({ toolFor: 'named' })),
+    /toolFor must be a function/,
+  );
 });
 
 test('the list keeps registration order and tells listeners of each change', () => {
@@ -650,4 +700,18 @@ test('a live workflow may name `artifacts`, the overlays Show draws for a kept r
       }),
     /live\.artifacts must be a function/,
   );
+});
+
+test('a replacement spread from the registered workflow keeps its buffer off', () => {
+  const registry = createWorkflowRegistry();
+  const passes = CORE_WORKFLOWS.find(
+    (def) => def.workflowId === 'satellite_pass',
+  );
+  assert.equal(passes.buffers, false);
+  registry.register(passes);
+  registry.replace({
+    ...registry.get('satellite_pass'),
+    toolFor: () => undefined,
+  });
+  assert.equal(registry.get('satellite_pass').buffers, false);
 });
