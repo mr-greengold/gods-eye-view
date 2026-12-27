@@ -64,6 +64,7 @@ import {
   materialTexture,
   rewriteLoadedGeometry,
 } from './internals.js';
+import { createLineRuns } from './drawLineRuns.js';
 import { createMeshSets } from './drawMeshes.js';
 import { createQuadSets } from './drawQuads.js';
 import { createCesiumFields } from './drawFields.js';
@@ -1046,7 +1047,9 @@ const animating = (record) => record.gpu?.animating();
  *   capabilities?: ReadonlySet<string>,
  *   requestRender?: (reason: string) => void,
  *   date?: () => number,
- *   now?: () => number, viewSheetScale?: number}} options `capabilities` gate
+ *   now?: () => number, viewSheetScale?: number,
+ *   createGpuIcons?: typeof createGpuIcons,
+ *   createPointSets?: typeof createPointSets}} options `capabilities` gate
  *   the GPU icon sets' members (by default they all are); `requestRender`,
  *   the frame port's, asks for the frames a GPU icon set needs on its own
  *   (its images packed), under the reason `icons:<set id>` (by default the
@@ -1055,7 +1058,10 @@ const animating = (record) => record.gpu?.animating();
  *   waits are timed by (`performance.now` by default); `viewSheetScale`, the
  *   scale view sheets are drawn at (`viewSheetScale` in `ports.js`; 1 by
  *   default): at 0.5, a sheet's half-size copy (`halfImage`) where it has
- *   one; at any other scale the sheet itself.
+ *   one; at any other scale the sheet itself; `createGpuIcons` and
+ *   `createPointSets`, optional factories overriding Core's default GPU icon
+ *   set and point set hosts (`gpuIcons.js`, `drawPoints.js`) with the same
+ *   dependency bags.
  */
 export function createCesiumDraw({
   scene,
@@ -1065,6 +1071,8 @@ export function createCesiumDraw({
   date = null,
   now = () => performance.now(),
   viewSheetScale = 1,
+  createGpuIcons: gpuIconsFactory = createGpuIcons,
+  createPointSets: pointSetsFactory = createPointSets,
 }) {
   const sets = new Map();
   // Active prefix-level layer opacity multipliers (`prefix -> alpha in [0, 1)`),
@@ -1609,7 +1617,7 @@ export function createCesiumDraw({
     return handle;
   }
 
-  const gpu = createGpuIcons({
+  const gpu = gpuIconsFactory({
     scene,
     capabilities,
     date,
@@ -3269,7 +3277,7 @@ export function createCesiumDraw({
     patchPoints,
     removePoints,
     setPointsAlpha,
-  } = createPointSets({
+  } = pointSetsFactory({
     scene,
     toColor,
     heightReferenceOf,
@@ -3768,12 +3776,48 @@ export function createCesiumDraw({
     return primitive;
   }
 
+  /** A line's positions as x, y, z a point: its own array when it is one. */
+  function packedPositions(positions) {
+    if (positions instanceof Float64Array) return positions;
+    const packed = new Float64Array(positions.length * 3);
+    for (let i = 0; i < positions.length; i++)
+      Cesium.Cartesian3.pack(
+        toCartesianInto(positions[i], packScratch),
+        packed,
+        i * 3,
+      );
+    return packed;
+  }
+  const packScratch = new Cesium.Cartesian3();
+
   /**
-   * Build one `Cesium.Primitive` holding every drawable run of a broken
-   * overlaid line item, with horizon-culled `overlayLineAppearance` and
-   * matching `depthFailAppearance` so the set draws in one command per bucket.
+   * Every drawable run of a broken overlaid line item in one primitive, its
+   * fragments past the horizon dropped: from one copy of each point
+   * (`createLineRuns`), or, in a background set and where the scene cannot
+   * draw that, one `Cesium.Primitive` with `overlayLineAppearance` and a matching
+   * `depthFailAppearance`. Null when no run makes a line.
    */
   function batchedOverlayLine(record, item, id) {
+    const material = lineMaterial(record, item.style);
+    const depthMaterial = lineMaterial(record, item.depthFail ?? item.style);
+    // A background set's lines are built off the frame, by Cesium's workers.
+    if (
+      !inBackground(record, item) &&
+      (item.depthFail == null || item.depthFail.kind === 'solid')
+    ) {
+      const own = createLineRuns({
+        scene,
+        positions: packedPositions(item.positions),
+        breaks: item.breaks,
+        widthPx: item.widthPx,
+        materials: { front: material, behind: depthMaterial },
+        horizon: OVERLAY_HORIZON,
+      });
+      if (own) {
+        own.show = item.show !== false;
+        return own;
+      }
+    }
     const points = linePositions({ ...item, mode: '3d' });
     if (points.length < 2) return null;
     const spans = pieceSpans(item, points.length, false);
@@ -3794,8 +3838,6 @@ export function createCesiumDraw({
       );
     }
     if (!instances.length) return null;
-    const material = lineMaterial(record, item.style);
-    const depthMaterial = lineMaterial(record, item.depthFail ?? item.style);
     const primitive = new UnpickablePrimitive({
       geometryInstances: instances,
       appearance: overlayLineAppearance(material),
